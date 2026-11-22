@@ -59,10 +59,36 @@ def main() -> int:
     show("workload view", c.get("/workloads/web"))
 
     show(
-        "node reports the eviction succeeded",
+        "operator renames workload web -> frontend (old name stays an alias)",
+        c.post("/workloads/web/rename", json={"name": "frontend"}),
+    )
+    show("old name still resolves after the rename", c.get("/workloads/web"))
+    show(
+        "a new-agent pod registers under the new name",
+        c.put(
+            "/pods/frontend-extra",
+            json={
+                "uid": "frontend-extra",
+                "node": "node-a",
+                "workload": "frontend",
+                "ready": True,
+            },
+        ),
+    )
+    show(
+        "pods filtered by the old name show the new name",
+        c.get("/pods", params={"workload": "web"}),
+    )
+    show(
+        "a second claim shows the new name on new dispatches only",
+        c.post("/drain/claims", json={"node": "node-a", "limit": 10}),
+    )
+
+    show(
+        "node reports the pre-rename eviction succeeded (task keeps old name)",
         c.post(f"/drain/tasks/{task['task_id']}/result", json={"outcome": "succeeded"}),
     )
-    show("workload view after success", c.get("/workloads/web"))
+    show("workload view after success (via the old alias)", c.get("/workloads/web"))
 
     if len(approved) > 1:
         other = approved[1]
@@ -73,11 +99,15 @@ def main() -> int:
                 json={"outcome": "aborted", "note": "eviction API refused"},
             ),
         )
-        show("workload view after abort", c.get("/workloads/web"))
+        show("workload view after abort", c.get("/workloads/frontend"))
 
     show(
         "a stale replay of the first report changes nothing",
         c.post(f"/drain/tasks/{task['task_id']}/result", json={"outcome": "aborted"}),
+    )
+    show(
+        "renaming to a historical name is rejected",
+        c.post("/workloads/frontend/rename", json={"name": "web"}),
     )
     show("status", c.get("/status"))
     return 0

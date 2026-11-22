@@ -25,6 +25,7 @@ from .models import (
     ReadinessReport,
     StatusOut,
     WorkloadOut,
+    WorkloadRename,
     WorkloadUpsert,
 )
 
@@ -121,6 +122,27 @@ def put_workload(name: str, body: WorkloadUpsert) -> WorkloadOut:
 @app.get("/workloads", response_model=list[WorkloadOut], tags=["workloads"])
 def get_workloads() -> list[WorkloadOut]:
     return service.list_workloads()
+
+
+@app.post(
+    "/workloads/{name}/rename",
+    response_model=WorkloadOut,
+    tags=["workloads"],
+    summary="Rename a workload (old name becomes a permanent alias)",
+    description=(
+        "Changes the workload's current name atomically. The previous name "
+        "stays usable for lookups, floor updates, pod registration, filtering "
+        "and task settlement, and shares the same ready count and eviction "
+        "budget. Pods and dispatched tasks keep one identity; tasks retain the "
+        "name they were dispatched under. The new name is rejected with 409 if "
+        "it has ever been used as a current or historical name."
+    ),
+)
+def rename_workload(name: str, body: WorkloadRename) -> WorkloadOut:
+    try:
+        return service.rename_workload(name, body.name)
+    except Exception as exc:
+        raise _http(exc)
 
 
 @app.get("/workloads/{name}", response_model=WorkloadOut, tags=["workloads"])

@@ -23,8 +23,20 @@ class WorkloadOut(BaseModel):
     effective_ready: int
     evicted: int
     removed: int
+    previous_names: list[str] = Field(
+        default_factory=list,
+        description="Former names, newest first. They remain valid aliases.",
+    )
     created_at: str
     updated_at: str
+
+
+class WorkloadRename(BaseModel):
+    name: str = Field(
+        min_length=1,
+        max_length=253,
+        description="New current name. Must never have been used by any workload.",
+    )
 
 
 class PodUpsert(BaseModel):

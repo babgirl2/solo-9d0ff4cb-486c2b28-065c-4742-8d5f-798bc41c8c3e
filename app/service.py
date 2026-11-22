@@ -23,6 +23,15 @@ Design notes
   never affect a replacement pod or a newer task.  Reporting on an
   already-settled task is a no-op acknowledged as such.
 
+* **Workload identity is an id, not a name.**  Pods, tasks and readiness
+  accounting reference ``workloads.id``; names live in a registry
+  (``workload_names``) where every historical name remains a resolvable alias.
+  Renaming updates the current name in one transaction.  Because all writes
+  take ``BEGIN IMMEDIATE``, a rename interleaved with a registration, claim or
+  report is seen by each operation either wholly before or wholly after.
+  Tasks additionally keep the name they were dispatched under, so settling an
+  old task never rewrites its history.
+
 * **Reports are idempotent by optional ``report_id``** and stale reports are
   acknowledged without mutating state.
 """
@@ -58,6 +67,15 @@ EVICTED = "evicted"
 REMOVED = "removed"
 DISPATCHED = "dispatched"
 
+# Pods are joined with their workload's *current* name so every read shows the
+# post-rename name without having to rewrite pod rows on rename.
+_POD_SELECT = (
+    "SELECT p.*, wn.name AS workload_name"
+    " FROM pods p"
+    " JOIN workload_names wn"
+    "   ON wn.workload_id = p.workload_id AND wn.is_current = 1"
+)
+
 
 class Conflict(Exception):
     """Request conflicts with current state (HTTP 409)."""
@@ -80,6 +98,40 @@ def _connect() -> sqlite3.Connection:
 
 
 # ---------------------------------------------------------------------------
+# Workload identity helpers
+
+
+def _workload_by_name(conn: sqlite3.Connection, name: str) -> sqlite3.Row | None:
+    """Resolve a current name *or* a historical alias to its workload."""
+    return conn.execute(
+        "SELECT w.* FROM workload_names wn"
+        " JOIN workloads w ON w.id = wn.workload_id"
+        " WHERE wn.name = ?",
+        (name,),
+    ).fetchone()
+
+
+def _current_name(conn: sqlite3.Connection, workload_id: str) -> str | None:
+    row = conn.execute(
+        "SELECT name FROM workload_names"
+        " WHERE workload_id = ? AND is_current = 1",
+        (workload_id,),
+    ).fetchone()
+    return row["name"] if row else None
+
+
+def _name_rows(conn: sqlite3.Connection, workload_id: str) -> list[sqlite3.Row]:
+    # Current name first, then the most recent alias.  rowid breaks ties when
+    # several renames happen within the same millisecond.
+    return conn.execute(
+        "SELECT name, is_current, created_at FROM workload_names"
+        " WHERE workload_id = ?"
+        " ORDER BY is_current DESC, created_at DESC, rowid DESC",
+        (workload_id,),
+    ).fetchall()
+
+
+# ---------------------------------------------------------------------------
 # Row helpers
 
 
@@ -99,7 +151,7 @@ def _pod_out(conn: sqlite3.Connection, row: sqlite3.Row) -> PodOut:
     return PodOut(
         uid=row["uid"],
         node=row["node"],
-        workload=row["workload"],
+        workload=row["workload_name"],
         ready=bool(row["ready"]),
         state=row["state"],
         effective_ready=effective,
@@ -111,6 +163,8 @@ def _pod_out(conn: sqlite3.Connection, row: sqlite3.Row) -> PodOut:
 
 
 def _task_out(row: sqlite3.Row) -> EvictionTaskOut:
+    # ``workload`` is the snapshot taken at dispatch time; a rename does not
+    # rewrite tasks that were already handed out.
     return EvictionTaskOut(
         task_id=row["id"],
         pod_uid=row["pod_uid"],
@@ -124,61 +178,70 @@ def _task_out(row: sqlite3.Row) -> EvictionTaskOut:
     )
 
 
-def _workload_stats(conn: sqlite3.Connection, names: Iterable[str]) -> list[WorkloadOut]:
-    names = sorted(set(names))
-    out: list[WorkloadOut] = []
-    for name in names:
-        wl = conn.execute(
-            "SELECT * FROM workloads WHERE name = ?", (name,)
-        ).fetchone()
-        if wl is None:
-            continue
-        active_total = conn.execute(
-            "SELECT COUNT(*) AS n FROM pods WHERE workload = ? AND state = 'active'",
-            (name,),
-        ).fetchone()["n"]
-        active_ready = conn.execute(
-            "SELECT COUNT(*) AS n FROM pods"
-            " WHERE workload = ? AND state = 'active' AND ready = 1",
-            (name,),
-        ).fetchone()["n"]
-        effective_ready = conn.execute(
-            "SELECT COUNT(*) AS n FROM pods p"
-            " WHERE p.workload = ? AND p.state = 'active' AND p.ready = 1"
-            "   AND NOT EXISTS ("
-            "     SELECT 1 FROM eviction_tasks t"
-            "     WHERE t.pod_uid = p.uid AND t.status = 'dispatched'"
-            "   )",
-            (name,),
-        ).fetchone()["n"]
-        reserved = conn.execute(
-            "SELECT COUNT(*) AS n FROM eviction_tasks"
-            " WHERE workload = ? AND status = 'dispatched'",
-            (name,),
-        ).fetchone()["n"]
-        evicted = conn.execute(
-            "SELECT COUNT(*) AS n FROM pods WHERE workload = ? AND state = 'evicted'",
-            (name,),
-        ).fetchone()["n"]
-        removed = conn.execute(
-            "SELECT COUNT(*) AS n FROM pods WHERE workload = ? AND state = 'removed'",
-            (name,),
-        ).fetchone()["n"]
-        out.append(
-            WorkloadOut(
-                name=name,
-                ready_floor=wl["ready_floor"],
-                active_total=active_total,
-                active_ready=active_ready,
-                reserved=reserved,
-                effective_ready=effective_ready,
-                evicted=evicted,
-                removed=removed,
-                created_at=wl["created_at"],
-                updated_at=wl["updated_at"],
-            )
-        )
-    return out
+def _workload_out(conn: sqlite3.Connection, wl: sqlite3.Row) -> WorkloadOut:
+    """Build stats for one workload row, counted by stable id."""
+    wid = wl["id"]
+    name = _current_name(conn, wid)
+    active_total = conn.execute(
+        "SELECT COUNT(*) AS n FROM pods WHERE workload_id = ? AND state = 'active'",
+        (wid,),
+    ).fetchone()["n"]
+    active_ready = conn.execute(
+        "SELECT COUNT(*) AS n FROM pods"
+        " WHERE workload_id = ? AND state = 'active' AND ready = 1",
+        (wid,),
+    ).fetchone()["n"]
+    effective_ready = conn.execute(
+        "SELECT COUNT(*) AS n FROM pods p"
+        " WHERE p.workload_id = ? AND p.state = 'active' AND p.ready = 1"
+        "   AND NOT EXISTS ("
+        "     SELECT 1 FROM eviction_tasks t"
+        "     WHERE t.pod_uid = p.uid AND t.status = 'dispatched'"
+        "   )",
+        (wid,),
+    ).fetchone()["n"]
+    reserved = conn.execute(
+        "SELECT COUNT(*) AS n FROM eviction_tasks"
+        " WHERE workload_id = ? AND status = 'dispatched'",
+        (wid,),
+    ).fetchone()["n"]
+    evicted = conn.execute(
+        "SELECT COUNT(*) AS n FROM pods WHERE workload_id = ? AND state = 'evicted'",
+        (wid,),
+    ).fetchone()["n"]
+    removed = conn.execute(
+        "SELECT COUNT(*) AS n FROM pods WHERE workload_id = ? AND state = 'removed'",
+        (wid,),
+    ).fetchone()["n"]
+    return WorkloadOut(
+        name=name,
+        ready_floor=wl["ready_floor"],
+        active_total=active_total,
+        active_ready=active_ready,
+        reserved=reserved,
+        effective_ready=effective_ready,
+        evicted=evicted,
+        removed=removed,
+        previous_names=[
+            r["name"] for r in _name_rows(conn, wid) if not r["is_current"]
+        ],
+        created_at=wl["created_at"],
+        updated_at=wl["updated_at"],
+    )
+
+
+def _workload_stats(
+    conn: sqlite3.Connection, workload_ids: Iterable[str]
+) -> list[WorkloadOut]:
+    rows = []
+    for wid in dict.fromkeys(workload_ids):
+        wl = conn.execute("SELECT * FROM workloads WHERE id = ?", (wid,)).fetchone()
+        if wl is not None:
+            rows.append(wl)
+    # ``workloads.name`` always holds the current name, so output order is
+    # stable and human-friendly after a rename.
+    rows.sort(key=lambda r: r["name"])
+    return [_workload_out(conn, wl) for wl in rows]
 
 
 def _ensure_node(conn: sqlite3.Connection, name: str, *, draining: bool = False) -> sqlite3.Row:
@@ -250,22 +313,85 @@ def _store_report(
 
 
 def upsert_workload(name: str, ready_floor: int) -> WorkloadOut:
+    """Register a workload, or update the floor via its current or old name."""
     ts = now_iso()
     conn = _connect()
     try:
         with db.transaction(conn, immediate=True):
-            if conn.execute("SELECT 1 FROM workloads WHERE name = ?", (name,)).fetchone():
+            existing = _workload_by_name(conn, name)
+            if existing is not None:
                 conn.execute(
-                    "UPDATE workloads SET ready_floor = ?, updated_at = ? WHERE name = ?",
-                    (ready_floor, ts, name),
+                    "UPDATE workloads SET ready_floor = ?, updated_at = ? WHERE id = ?",
+                    (ready_floor, ts, existing["id"]),
                 )
+                wid = existing["id"]
             else:
+                wid = uuid.uuid4().hex
                 conn.execute(
-                    "INSERT INTO workloads(name, ready_floor, created_at, updated_at)"
-                    " VALUES (?, ?, ?, ?)",
-                    (name, ready_floor, ts, ts),
+                    "INSERT INTO workloads(id, name, ready_floor, created_at, updated_at)"
+                    " VALUES (?, ?, ?, ?, ?)",
+                    (wid, name, ready_floor, ts, ts),
                 )
-            return _workload_stats(conn, [name])[0]
+                conn.execute(
+                    "INSERT INTO workload_names(name, workload_id, is_current, created_at)"
+                    " VALUES (?, ?, 1, ?)",
+                    (name, wid, ts),
+                )
+            wl = conn.execute("SELECT * FROM workloads WHERE id = ?", (wid,)).fetchone()
+            return _workload_out(conn, wl)
+    finally:
+        conn.close()
+
+
+def rename_workload(current_name: str, new_name: str) -> WorkloadOut:
+    """Give a workload a new current name; keep the old one as an alias.
+
+    A rename is initiated from the workload's *current* name; the previous
+    name is only an alias and cannot start another rename.  The target is
+    rejected if it has ever been used as a name (current or historical) by any
+    workload.  The whole switch happens in one write transaction, so
+    concurrent registration / claims / reports observe either the complete
+    pre-rename or the complete post-rename state.
+    """
+    conn = _connect()
+    try:
+        with db.transaction(conn, immediate=True):
+            wl = conn.execute(
+                "SELECT * FROM workloads WHERE name = ?", (current_name,)
+            ).fetchone()
+            if wl is None:
+                alias = _workload_by_name(conn, current_name)
+                if alias is not None:
+                    raise Conflict(
+                        f"{current_name!r} is a previous name; rename from the"
+                        f" current name {_current_name(conn, alias['id'])!r}"
+                    )
+                raise NotFound(f"workload {current_name!r} not found")
+            if conn.execute(
+                "SELECT 1 FROM workload_names WHERE name = ?", (new_name,)
+            ).fetchone():
+                raise Conflict(
+                    f"name {new_name!r} is already in use as a current or previous"
+                    " workload name"
+                )
+            ts = now_iso()
+            conn.execute(
+                "UPDATE workload_names SET is_current = 0 WHERE workload_id = ?",
+                (wl["id"],),
+            )
+            conn.execute(
+                "INSERT INTO workload_names(name, workload_id, is_current, created_at)"
+                " VALUES (?, ?, 1, ?)",
+                (new_name, wl["id"], ts),
+            )
+            conn.execute(
+                "UPDATE workloads SET name = ?, updated_at = ? WHERE id = ?",
+                (new_name, ts, wl["id"]),
+            )
+            wl = conn.execute(
+                "SELECT * FROM workloads WHERE id = ?", (wl["id"],)
+            ).fetchone()
+            return _workload_out(conn, wl)
     finally:
         conn.close()
 
@@ -273,10 +399,14 @@ def upsert_workload(name: str, ready_floor: int) -> WorkloadOut:
 def get_workload(name: str) -> WorkloadOut:
     conn = _connect()
     try:
-        stats = _workload_stats(conn, [name])
-        if not stats:
-            raise NotFound(f"workload {name!r} not found")
-        return stats[0]
+        # Deferred read transaction: the name lookup and the counters it
+        # describes come from one snapshot, so a concurrent rename is seen
+        # either wholly before or wholly after.
+        with db.transaction(conn):
+            wl = _workload_by_name(conn, name)
+            if wl is None:
+                raise NotFound(f"workload {name!r} not found")
+            return _workload_out(conn, wl)
     finally:
         conn.close()
 
@@ -284,11 +414,9 @@ def get_workload(name: str) -> WorkloadOut:
 def list_workloads() -> list[WorkloadOut]:
     conn = _connect()
     try:
-        names = [
-            r["name"]
-            for r in conn.execute("SELECT name FROM workloads ORDER BY name").fetchall()
-        ]
-        return _workload_stats(conn, names)
+        with db.transaction(conn):
+            rows = conn.execute("SELECT * FROM workloads ORDER BY name").fetchall()
+            return [_workload_out(conn, wl) for wl in rows]
     finally:
         conn.close()
 
@@ -351,9 +479,9 @@ def upsert_pod(body: PodUpsert) -> PodOut:
     conn = _connect()
     try:
         with db.transaction(conn, immediate=True):
-            workload = conn.execute(
-                "SELECT * FROM workloads WHERE name = ?", (body.workload,)
-            ).fetchone()
+            # Resolve through the name registry: the old name keeps working
+            # after a rename and identifies the same workload.
+            workload = _workload_by_name(conn, body.workload)
             if workload is None:
                 raise NotFound(
                     f"workload {body.workload!r} is not registered; register its ready_floor first"
@@ -365,15 +493,16 @@ def upsert_pod(body: PodUpsert) -> PodOut:
             ).fetchone()
             if existing is None:
                 conn.execute(
-                    "INSERT INTO pods(uid, node, workload, ready, state,"
+                    "INSERT INTO pods(uid, node, workload_id, ready, state,"
                     " created_at, updated_at)"
                     " VALUES (?, ?, ?, ?, 'active', ?, ?)",
-                    (body.uid, body.node, body.workload, int(body.ready), ts, ts),
+                    (body.uid, body.node, workload["id"], int(body.ready), ts, ts),
                 )
             elif existing["state"] == ACTIVE:
-                if existing["workload"] != body.workload:
+                if existing["workload_id"] != workload["id"]:
                     raise Conflict(
-                        f"pod {body.uid!r} already belongs to workload {existing['workload']!r}"
+                        f"pod {body.uid!r} already belongs to workload"
+                        f" {_current_name(conn, existing['workload_id'])!r}"
                     )
                 if existing["node"] != body.node:
                     # Uids are immutable and a pod cannot change node without
@@ -398,7 +527,9 @@ def upsert_pod(body: PodUpsert) -> PodOut:
                     f"pod {body.uid!r} is {existing['state']};"
                     " register the replacement with a new uid"
                 )
-            row = conn.execute("SELECT * FROM pods WHERE uid = ?", (body.uid,)).fetchone()
+            row = conn.execute(
+                _POD_SELECT + " WHERE p.uid = ?", (body.uid,)
+            ).fetchone()
             return _pod_out(conn, row)
     finally:
         conn.close()
@@ -407,10 +538,11 @@ def upsert_pod(body: PodUpsert) -> PodOut:
 def get_pod(uid: str) -> PodOut:
     conn = _connect()
     try:
-        row = conn.execute("SELECT * FROM pods WHERE uid = ?", (uid,)).fetchone()
-        if row is None:
-            raise NotFound(f"pod {uid!r} not found")
-        return _pod_out(conn, row)
+        with db.transaction(conn):
+            row = conn.execute(_POD_SELECT + " WHERE p.uid = ?", (uid,)).fetchone()
+            if row is None:
+                raise NotFound(f"pod {uid!r} not found")
+            return _pod_out(conn, row)
     finally:
         conn.close()
 
@@ -418,19 +550,31 @@ def get_pod(uid: str) -> PodOut:
 def list_pods(
     *, node: str | None = None, workload: str | None = None, state: str | None = None
 ) -> list[PodOut]:
+    """List pods.  ``workload`` accepts the current name or any old name."""
     conn = _connect()
     try:
-        sql = "SELECT * FROM pods"
-        clauses: list[str] = []
-        params: list[Any] = []
-        for column, value in (("node", node), ("workload", workload), ("state", state)):
-            if value is not None:
-                clauses.append(f"{column} = ?")
-                params.append(value)
-        if clauses:
-            sql += " WHERE " + " AND ".join(clauses)
-        sql += " ORDER BY workload, created_at, uid"
-        return [_pod_out(conn, row) for row in conn.execute(sql, params).fetchall()]
+        with db.transaction(conn):
+            clauses: list[str] = []
+            params: list[Any] = []
+            if node is not None:
+                clauses.append("p.node = ?")
+                params.append(node)
+            if workload is not None:
+                wl = _workload_by_name(conn, workload)
+                if wl is None:
+                    return []
+                clauses.append("p.workload_id = ?")
+                params.append(wl["id"])
+            if state is not None:
+                clauses.append("p.state = ?")
+                params.append(state)
+            sql = _POD_SELECT
+            if clauses:
+                sql += " WHERE " + " AND ".join(clauses)
+            sql += " ORDER BY wn.name, p.created_at, p.uid"
+            return [
+                _pod_out(conn, row) for row in conn.execute(sql, params).fetchall()
+            ]
     finally:
         conn.close()
 
@@ -456,7 +600,7 @@ def remove_pod(uid: str) -> PodOut:
                     " retired_at = ? WHERE uid = ?",
                     (ts, ts, uid),
                 )
-            row = conn.execute("SELECT * FROM pods WHERE uid = ?", (uid,)).fetchone()
+            row = conn.execute(_POD_SELECT + " WHERE p.uid = ?", (uid,)).fetchone()
             return _pod_out(conn, row)
     finally:
         conn.close()
@@ -466,7 +610,7 @@ def report_readiness(uid: str, ready: bool, report_id: str | None) -> dict[str, 
     conn = _connect()
     try:
         with db.transaction(conn, immediate=True):
-            row = conn.execute("SELECT * FROM pods WHERE uid = ?", (uid,)).fetchone()
+            row = conn.execute(_POD_SELECT + " WHERE p.uid = ?", (uid,)).fetchone()
             if row is None:
                 raise NotFound(f"pod {uid!r} not found")
             if report_id is not None:
@@ -490,7 +634,7 @@ def report_readiness(uid: str, ready: bool, report_id: str | None) -> dict[str, 
                 "UPDATE pods SET ready = ?, updated_at = ? WHERE uid = ?",
                 (int(ready), now_iso(), uid),
             )
-            row = conn.execute("SELECT * FROM pods WHERE uid = ?", (uid,)).fetchone()
+            row = conn.execute(_POD_SELECT + " WHERE p.uid = ?", (uid,)).fetchone()
             payload = {
                 "pod": _pod_out(conn, row).model_dump(),
                 "applied": True,
@@ -513,28 +657,33 @@ def claim(node: str, limit: int) -> ClaimResponse:
         with db.transaction(conn, immediate=True):
             _ensure_node(conn, node, draining=True)
             candidates = conn.execute(
-                "SELECT * FROM pods WHERE node = ? AND state = 'active'"
-                " ORDER BY workload, ready ASC, created_at, uid",
+                "SELECT p.*, wn.name AS workload_name FROM pods p"
+                " JOIN workload_names wn"
+                "   ON wn.workload_id = p.workload_id AND wn.is_current = 1"
+                " WHERE p.node = ? AND p.state = 'active'"
+                " ORDER BY wn.name, p.ready ASC, p.created_at, p.uid",
                 (node,),
             ).fetchall()
 
             effective: dict[str, int] = {}
             floors: dict[str, int] = {}
+            names: dict[str, str] = {}
             for row in candidates:
-                wl = row["workload"]
-                if wl not in effective:
-                    stats = conn.execute(
-                        "SELECT ready_floor FROM workloads WHERE name = ?", (wl,)
+                wid = row["workload_id"]
+                if wid not in effective:
+                    wl = conn.execute(
+                        "SELECT * FROM workloads WHERE id = ?", (wid,)
                     ).fetchone()
-                    floors[wl] = stats["ready_floor"] if stats else 0
-                    effective[wl] = conn.execute(
+                    floors[wid] = wl["ready_floor"] if wl else 0
+                    names[wid] = row["workload_name"]
+                    effective[wid] = conn.execute(
                         "SELECT COUNT(*) AS n FROM pods p"
-                        " WHERE p.workload = ? AND p.state = 'active' AND p.ready = 1"
+                        " WHERE p.workload_id = ? AND p.state = 'active' AND p.ready = 1"
                         "   AND NOT EXISTS ("
                         "     SELECT 1 FROM eviction_tasks t"
                         "     WHERE t.pod_uid = p.uid AND t.status = 'dispatched'"
                         "   )",
-                        (wl,),
+                        (wid,),
                     ).fetchone()["n"]
 
             ts = now_iso()
@@ -547,12 +696,13 @@ def claim(node: str, limit: int) -> ClaimResponse:
             approved: list[ApprovedEviction] = []
             waiting: list[WaitingPod] = []
             for row in candidates:
+                wid = row["workload_id"]
                 open_id = open_by_pod.get(row["uid"])
                 if open_id is not None:
                     waiting.append(
                         WaitingPod(
                             pod_uid=row["uid"],
-                            workload=row["workload"],
+                            workload=names[wid],
                             reason=OPEN_TASK_REASON,
                             detail={"task_id": open_id},
                             open_task_id=open_id,
@@ -563,7 +713,7 @@ def claim(node: str, limit: int) -> ClaimResponse:
                     waiting.append(
                         WaitingPod(
                             pod_uid=row["uid"],
-                            workload=row["workload"],
+                            workload=names[wid],
                             reason=LIMIT_REASON,
                             detail={"limit": limit},
                         )
@@ -571,36 +721,36 @@ def claim(node: str, limit: int) -> ClaimResponse:
                     continue
                 if row["ready"]:
                     # Spending one ready replica must still leave the floor.
-                    if effective[row["workload"]] - 1 < floors[row["workload"]]:
+                    if effective[wid] - 1 < floors[wid]:
                         waiting.append(
                             WaitingPod(
                                 pod_uid=row["uid"],
-                                workload=row["workload"],
+                                workload=names[wid],
                                 reason=FLOOR_REASON,
                                 detail={
-                                    "effective_ready": effective[row["workload"]],
-                                    "ready_floor": floors[row["workload"]],
+                                    "effective_ready": effective[wid],
+                                    "ready_floor": floors[wid],
                                 },
                             )
                         )
                         continue
-                    effective[row["workload"]] -= 1
+                    effective[wid] -= 1
                 # A not-ready pod consumes no ready budget: evicting it cannot
                 # push the workload below its floor.
 
                 task_id = str(uuid.uuid4())
                 conn.execute(
-                    "INSERT INTO eviction_tasks(id, pod_uid, node, workload,"
-                    " status, created_at, updated_at)"
-                    " VALUES (?, ?, ?, ?, 'dispatched', ?, ?)",
-                    (task_id, row["uid"], node, row["workload"], ts, ts),
+                    "INSERT INTO eviction_tasks(id, pod_uid, node, workload_id,"
+                    " workload, status, created_at, updated_at)"
+                    " VALUES (?, ?, ?, ?, ?, 'dispatched', ?, ?)",
+                    (task_id, row["uid"], node, wid, names[wid], ts, ts),
                 )
                 approved.append(
                     ApprovedEviction(
                         task_id=task_id,
                         pod_uid=row["uid"],
                         node=node,
-                        workload=row["workload"],
+                        workload=names[wid],
                         dispatched_at=ts,
                     )
                 )
@@ -634,11 +784,11 @@ def record_eviction_result(
                     replay["task"] = _task_out(task).model_dump()
                     replay["workloads"] = [
                         w.model_dump()
-                        for w in _workload_stats(conn, [task["workload"]])
+                        for w in _workload_stats(conn, [task["workload_id"]])
                     ]
                     return replay
 
-            workloads = _workload_stats(conn, [task["workload"]])
+            workloads = _workload_stats(conn, [task["workload_id"]])
             if task["status"] != DISPATCHED:
                 # Old report for an already-settled task: acknowledge, mutate
                 # nothing (in particular, never touch a newer task/pod).
@@ -699,7 +849,8 @@ def record_eviction_result(
                 "duplicate": False,
                 "ignored_reason": None,
                 "workloads": [
-                    w.model_dump() for w in _workload_stats(conn, [task["workload"]])
+                    w.model_dump()
+                    for w in _workload_stats(conn, [task["workload_id"]])
                 ],
             }
             _store_report(conn, body.report_id, "eviction", task_id, payload)
@@ -715,19 +866,34 @@ def record_eviction_result(
 def list_tasks(
     *, status: str | None = None, node: str | None = None, workload: str | None = None
 ) -> list[EvictionTaskOut]:
+    """List tasks.  ``workload`` matches the current name or any old name.
+
+    Filtering by a name selects every task belonging to that workload, both
+    tasks dispatched before the rename (which still display the old name) and
+    tasks dispatched after it.
+    """
     conn = _connect()
     try:
-        sql = "SELECT * FROM eviction_tasks"
-        clauses: list[str] = []
-        params: list[Any] = []
-        for column, value in (("status", status), ("node", node), ("workload", workload)):
-            if value is not None:
-                clauses.append(f"{column} = ?")
-                params.append(value)
-        if clauses:
-            sql += " WHERE " + " AND ".join(clauses)
-        sql += " ORDER BY created_at, id"
-        return [_task_out(r) for r in conn.execute(sql, params).fetchall()]
+        with db.transaction(conn):
+            clauses: list[str] = []
+            params: list[Any] = []
+            if status is not None:
+                clauses.append("status = ?")
+                params.append(status)
+            if node is not None:
+                clauses.append("node = ?")
+                params.append(node)
+            if workload is not None:
+                wl = _workload_by_name(conn, workload)
+                if wl is None:
+                    return []
+                clauses.append("workload_id = ?")
+                params.append(wl["id"])
+            sql = "SELECT * FROM eviction_tasks"
+            if clauses:
+                sql += " WHERE " + " AND ".join(clauses)
+            sql += " ORDER BY created_at, id"
+            return [_task_out(r) for r in conn.execute(sql, params).fetchall()]
     finally:
         conn.close()
 
@@ -746,18 +912,16 @@ def get_task(task_id: str) -> EvictionTaskOut | None:
 def status() -> StatusOut:
     conn = _connect()
     try:
-        names = [
-            r["name"]
-            for r in conn.execute("SELECT name FROM workloads ORDER BY name").fetchall()
-        ]
-        open_tasks = conn.execute(
-            "SELECT COUNT(*) AS n FROM eviction_tasks WHERE status = 'dispatched'"
-        ).fetchone()["n"]
-        return StatusOut(
-            workloads=_workload_stats(conn, names),
-            nodes=list_nodes(),
-            open_tasks=open_tasks,
-        )
+        with db.transaction(conn):
+            rows = conn.execute("SELECT * FROM workloads ORDER BY name").fetchall()
+            open_tasks = conn.execute(
+                "SELECT COUNT(*) AS n FROM eviction_tasks WHERE status = 'dispatched'"
+            ).fetchone()["n"]
+            return StatusOut(
+                workloads=[_workload_out(conn, wl) for wl in rows],
+                nodes=list_nodes(),
+                open_tasks=open_tasks,
+            )
     finally:
         conn.close()
 

@@ -20,8 +20,11 @@ curl -s localhost:8000/healthz
 ```
 
 Data lives in the named volume `drain-data`, so `docker compose restart` (or
-`down` without `-v`) preserves registrations and unresolved evictions. To
-simulate a restart recovery test:
+`down` without `-v`) preserves registrations and unresolved evictions. An
+existing volume from the previous release is **upgraded in place on startup**
+(one transaction; if the upgrade cannot be completed the service refuses to
+start and leaves the old database untouched). To simulate a restart recovery
+test:
 
 ```bash
 # claim some tasks first, then:
@@ -40,10 +43,10 @@ docker compose down -v       # also drop the database
 
 | Entity | Meaning |
 | --- | --- |
-| **workload** | A named group of pods with a `ready_floor` (minimum ready replicas that must stay up). |
+| **workload** | A group of pods with a `ready_floor` (minimum ready replicas that must stay up) and a stable identity independent of its name. |
 | **node** | A machine being drained. Registering a node marks it draining. |
 | **pod** | `uid` (immutable), `node`, `workload`, `ready`. Uses the Kubernetes convention that pod uids never change. |
-| **eviction task** | A durable reservation: `dispatched` → `succeeded` \| `aborted`. |
+| **eviction task** | A durable reservation: `dispatched` → `succeeded` \| `aborted`, recording the workload name at dispatch time. |
 
 Readiness as the coordinator sees it:
 
@@ -54,6 +57,37 @@ effective_ready(workload) = active pods with ready=1 and no open eviction task
 A dispatched pod is **counted as unavailable even if it still reports ready**.
 This is recomputed from the database, so it holds after a crash or restart.
 
+## Renaming a workload
+
+When new node agents start using a different environment prefix, rename the
+workload once instead of re-registering it:
+
+```bash
+curl -X POST localhost:8000/workloads/web/rename \
+     -H 'content-type: application/json' -d '{"name":"prod-web"}'
+```
+
+* The rename is atomic. Registration, claims and reports running at the same
+  time see either the complete pre-rename state or the complete post-rename
+  state — never a mix.
+* The **old name remains a permanent alias**. Both names resolve to the same
+  workload, so either one can read or set the ready floor, register pods,
+  filter pods/tasks, claim evictions and settle tasks. There is one ready
+  count and one eviction budget.
+* Workloads, pods and newly dispatched tasks display the **new name**. Tasks
+  dispatched before the rename keep their task id **and their dispatched
+  name**; their reports settle normally and land on the renamed workload.
+  `EvictionTaskOut.workload` is a historical snapshot for that reason.
+* A rename is initiated from the workload's current name. The target is
+  rejected with `409` if it has **ever** been a current or historical name of
+  any workload. `WorkloadOut.previous_names` lists the aliases.
+* If the rename fails, nothing changes: existing registrations and tasks keep
+  working under the old name.
+
+Renaming while old and new agents overlap is the supported path; the old
+agent's pod registration (`PUT /pods/{uid}` with the old workload name) is
+accepted and counted on the same workload.
+
 ## Workflow
 
 1. **Register** the workload (and its floor) and its pods.
@@ -63,6 +97,8 @@ This is recomputed from the database, so it holds after a crash or restart.
    curl -X PUT localhost:8000/pods/web-0 -H 'content-type: application/json' \
         -d '{"uid":"web-0","node":"node-a","workload":"web","ready":true}'
    ```
+   Renaming later (`POST /workloads/web/rename`) keeps old agents' `web`
+   registrations working — see [Renaming a workload](#renaming-a-workload).
 2. **Claim** work for a node (also usable from `/docs`):
    ```bash
    curl -X POST localhost:8000/drain/claims -H 'content-type: application/json' \
@@ -121,17 +157,18 @@ This is recomputed from the database, so it holds after a crash or restart.
 
 | Method | Path | Purpose |
 | --- | --- | --- |
-| `PUT` | `/workloads/{name}` | Register/update a workload floor |
-| `GET` | `/workloads`, `/workloads/{name}` | Readiness accounting |
+| `PUT` | `/workloads/{name}` | Register/update a workload floor (current or old name) |
+| `GET` | `/workloads`, `/workloads/{name}` | Readiness accounting (any alias) |
+| `POST` | `/workloads/{name}/rename` | Rename from the current name; old name becomes an alias |
 | `PUT` | `/nodes/{name}?draining=` | Register a node |
 | `GET` | `/nodes` | List nodes |
 | `PUT` | `/pods/{uid}` | Register/update a pod |
-| `GET` | `/pods?node=&workload=&state=` | List pods |
+| `GET` | `/pods?node=&workload=&state=` | List pods (workload accepts any alias) |
 | `GET` | `/pods/{uid}`, `DELETE /pods/{uid}` | Inspect / retire a pod |
 | `POST` | `/pods/{uid}/readiness` | Report readiness (optional `report_id`) |
 | `POST` | `/drain/claims` | Claim evictions for a node |
 | `POST` | `/drain/tasks/{id}/result` | Report `succeeded` / `aborted` |
-| `GET` | `/drain/tasks?status=&node=&workload=`, `/drain/tasks/{id}` | Inspect tasks |
+| `GET` | `/drain/tasks?status=&node=&workload=`, `/drain/tasks/{id}` | Inspect tasks (workload accepts any alias) |
 | `GET` | `/status` | Workloads + nodes + open task count |
 | `GET` | `/healthz` | Liveness/DB check |
 
